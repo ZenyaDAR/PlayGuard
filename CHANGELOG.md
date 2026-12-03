@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.2 — 2026-12-03
+
+### Fixed
+- Shopify `validate_theme` and `validate` no longer fail with
+  `MCP error -32001: Request timed out` on a large theme. They get a 300 s
+  request timeout instead of the SDK's 60 s, and a progress notification from
+  the upstream restarts the clock.
+
 ## 0.10.1 — 2026-11-01
 
 ### Added

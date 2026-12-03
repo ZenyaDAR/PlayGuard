@@ -615,6 +615,10 @@ function docsEnv(own: RegExp, defaults: Record<string, string> = {}): Record<str
 }
 
 const DOCS_SESSION_ID = randomUUID();
+// Theme validation runs theme-check over many files and outlasts the SDK's 60 s default
+// (MCP error -32001 "Request timed out"); progress notifications extend the deadline.
+const DOCS_SLOW_TOOLS = new Set(["validate", "validate_theme"]);
+const DOCS_SLOW_OPTS = { timeout: 300_000, resetTimeoutOnProgress: true, onprogress: () => {} };
 
 function docsUpstream(spec: DocsSpec) {
   const names = new Set<string>();
@@ -647,7 +651,7 @@ function docsUpstream(spec: DocsSpec) {
     let r = spec.cacheTools.has(name) ? readDocsCache<CallResult>(DOCS_CACHE_DIR, key, spec.ttlMs(args)) : null;
     if (r) extra.cached = true;
     else {
-      const send = async (c: Client) => c.callTool({ name, arguments: fwd });
+      const send = async (c: Client) => c.callTool({ name, arguments: fwd }, undefined, DOCS_SLOW_TOOLS.has(name) ? DOCS_SLOW_OPTS : undefined);
       let conn: Client;
       try {
         conn = await up.get();

@@ -403,7 +403,7 @@ Optional `SHOPIFY_DEV_MCP_ARGS` / `CONTEXT7_MCP_ARGS` are appended the same way 
 |------|--------|-----------------------------|
 | `search_docs_chunks` | Indented JSON → `## title` / url / content blocks; drops `score`/`domain`, exact duplicate chunks, and a byte-identical chunk whose URL differs only in the API version (its URL goes on an `also:` line; content that differs at all is kept). Content is never cut | −19% to −20% |
 | `learn_shopify_api` | Escaped ``\` `` fences are unescaped. Always returned whole, even on a repeat: it is the routing guide | −254 chars on `liquid` |
-| `validate`, `validate_theme` | Never rewritten, never cached | — |
+| `validate`, `validate_theme` | Never rewritten, never cached. 300 s request timeout instead of the SDK's 60 s (a whole theme outlasts it); a progress notification restarts the clock | — |
 | Shopify `tools/list` | Hides `feedback` (telemetry only), drops the telemetry params `model`/`user_prompt`, makes `conversationId` optional — PlayGuard fills in one id per process when it is omitted | 26.6K → 21.3K chars (−20%) |
 | `resolve-library-id` | One line per library: id, title, snippets, reputation, benchmark, versions (minus `__branch__*` junk), description cut to ~90 chars. Every id and the order are kept | −48% to −50% |
 | `query-docs` | GitHub `Source:` URLs become `org/repo@ref:path`; an exact duplicate snippet is dropped. Split only on the 32-dash separator; code is never touched | −1% to −2% |

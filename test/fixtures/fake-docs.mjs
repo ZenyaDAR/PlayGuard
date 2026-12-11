@@ -31,6 +31,10 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params: { name, argumen
       return text(fixture("shopify-dev/search-cart-ajax.txt"));
     case "learn_shopify_api": return text(fixture(args.api === "admin" ? "shopify-dev/learn-admin.txt" : "shopify-dev/learn-liquid.txt"));
     case "validate": return text(fixture("shopify-dev/validate-admin-bad.txt"));
+    case "validate_theme":
+      // The SDK's argument-validation error, as the 0.10.x logs recorded it.
+      if (!args.absoluteThemePath) return text('MCP error -32602: Input validation error: Invalid arguments for tool validate_theme: [ { "expected": "string", "code": "invalid_type", "path": [ "absoluteThemePath" ], "message": "Invalid input" } ]', true);
+      return text("ok validate_theme");
     case "resolve-library-id": return text(fixture("context7/resolve-nextjs.txt"));
     case "query-docs":
       if (args.libraryId === "/x") return text(fixture("context7/docs-badid.txt"), true);

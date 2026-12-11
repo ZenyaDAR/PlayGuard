@@ -156,7 +156,15 @@ PlayGuard starts the bundled Playwright MCP with `--codegen none`, which drops t
 
 #### Batching Hints
 
-Every `browser_evaluate` / `browser_run_code_unsafe` call waits at least ~0.5 s inside Playwright MCP for the page to settle. PlayGuard appends a one-line hint to those tools' descriptions (and to `browser_wait_for`) nudging the agent to combine checks into fewer calls. `PLAYGUARD_HINTS=false` turns this off.
+Every `browser_evaluate` / `browser_run_code_unsafe` call waits at least ~0.5 s inside Playwright MCP for the page to settle. PlayGuard appends a one-line hint to those tools' descriptions (and to `browser_wait_for`) nudging the agent to combine checks into fewer calls; the `browser_run_code_unsafe` hint also says that its function runs in a sandbox that has only `page` (no `require`, `setTimeout`, `fetch`, `URL`). `PLAYGUARD_HINTS=false` turns this off.
+
+#### Error Hints
+
+When an upstream error does not say what to do next, PlayGuard appends a one-line `[PlayGuard]` hint after the original text (the error itself is never changed): a missing sandbox global in `browser_run_code_unsafe`, a file outside the allowed folders, a relative `filename` that does not exist (Playwright resolves it against PlayGuard's working folder, not `.playguard/.qa`), `browser_file_upload` without an open file chooser, `browser_handle_dialog` with no dialog open, and a browser profile held by another session. A call rejected for its arguments, by any upstream, gets the tool's parameters listed from its schema. `PLAYGUARD_HINTS=false` turns these off.
+
+#### Long Scripts
+
+`browser_run_code_unsafe` gets a 180 s request timeout instead of the MCP SDK's 60 s (`PLAYGUARD_PW_TIMEOUT`, in seconds; `0` = the SDK default). `browser_evaluate` keeps 60 s: Playwright gives it no timeout of its own, so a page promise that never settles would otherwise hold the agent for 3 minutes. A call to either that runs out comes back as a tool error that says so and how to split the script, not as a bare `MCP error -32001`.
 
 #### Screenshot Policy
 
@@ -537,7 +545,8 @@ Use forward slashes in JSON strings. Spaces in paths do not need escaping:
 | `PLAYGUARD_HINT_THRESHOLD` | `4` | After N consecutive snapshots without any action, inject a hint listing available interactive refs |
 | `PLAYGUARD_PREFETCH_SNAPSHOT` | `false` | Set `true` to prefetch a snapshot in the background after `browser_navigate` |
 | `PLAYGUARD_CODEGEN` | — | Set `keep` to stop PlayGuard adding `--codegen none` to the bundled Playwright MCP |
-| `PLAYGUARD_HINTS` | `true` | Set `false` to stop appending batching hints to tool descriptions |
+| `PLAYGUARD_HINTS` | `true` | Set `false` to stop appending batching hints to tool descriptions and hints to errors |
+| `PLAYGUARD_PW_TIMEOUT` | `180` | Request timeout for `browser_run_code_unsafe`, in seconds. `0` = the MCP SDK default (60 s) |
 | `PLAYGUARD_SMART_WAIT` | `false` | Set `1`/`true` to retry a snapshot that looks mid-load (few refs + a loading/spinner indicator) instead of returning it as-is |
 | `PLAYGUARD_SMART_WAIT_MS` | `1000` | Delay between smart-wait retries, in ms |
 | `PLAYGUARD_SMART_WAIT_MAX_RETRIES` | `3` | Max smart-wait retries before giving up and returning the snapshot with a warning |
@@ -684,8 +693,8 @@ Sample output:
 ```
 
 Each NDJSON line includes all fields for downstream analysis:
-- **Playwright:** `rawBytes`, `keptBytes`, `savedBytes`, `delta`, `cacheHit`, `prefetchHit`, `snapCount`, `scriptHash`; on errors `errText` (≤200 chars) and `thrown` for exceptions; `waitKind`/`waitTime` for `browser_wait_for`; `codeChars`/`codeHash`/`codeSleeps` for `browser_run_code_unsafe`; `fullPage`/`type` for screenshots
-- **Figma:** `fileKey`, `nodeId`, `inBytes`, `outBytes`, `savedTokens`, `metaKeysDeleted`, `invisiblePruned`, `svgRefsReplaced`, `instancesCollapsed`, `layoutCoordsRemoved`
+- **Playwright:** `rawBytes`, `keptBytes`, `savedBytes`, `delta`, `cacheHit`, `prefetchHit`, `snapCount`, `scriptHash`; on errors `errText` (≤200 chars) and `thrown` for exceptions; `waitKind`/`waitTime` for `browser_wait_for`; `codeChars`/`codeHash`/`codeSleeps` for `browser_run_code_unsafe` (`codeSource: "file"` when it ran a `filename`, `codeFileMissing` when that file could not be read); `timeoutMs` when a call ran out of time; `hinted` when an error hint was appended. Argument fields are logged for calls that threw too; `fullPage`/`type` for screenshots
+- **Figma:** `fileKey`, `nodeId`, `rateLimited` (Figma's Retry-After, s) and `retried`, `inBytes`, `outBytes`, `savedTokens`, `metaKeysDeleted`, `invisiblePruned`, `svgRefsReplaced`, `instancesCollapsed`, `layoutCoordsRemoved`
 - **Chrome DevTools:** `server: "devtools"`, `url`, `rawBytes`/`keptBytes` (every rewritten response, not only snapshots), `cacheHit`, `delta`/`deltaAdded`/`deltaRemoved`, `summarized`/`rows`, `trimmed`, `raw`, `redirected`/`visual`/`blocked`, `hinted`, `retried`/`revived`, `chromeRestarted`, `screenshotBytes`
 
 The DevTools counts in the sample are illustrative. For reference, one full end-to-end DevTools session on a pre-release build reported −42% — indicative, not a benchmark; your ratio depends on which tools the agent calls.
@@ -708,7 +717,7 @@ Measures proxy overhead, snapshot vs screenshot size, cache hit rate, and crash 
 npm test
 ```
 
-Covers `collapseRuns`, `compactSnap` (including token budget boundary), the full Figma optimizer pipeline (`optimizeFigmaResponse`), the structural budget trim (`budgetTrimFigma`), and the artifact-path plumbing — `withOutputDir`, `figmaLocalPath`, and `resolveUpstream`, which locates the Playwright MCP through the module graph — in `test/playguard.test.mjs`, plus `dead()` crash detection, `splitArgs()` quoting, the shared `ttlCache()` helper, the `decideSnapshot()` cache/delta/hint decision logic, the `section`/`around`/`depth` snapshot filtering, the `looksLikeLoading()` smart-wait heuristic, the `sortDeep()` Figma cache-key normalization, and the Module 8 Framelink-shape optimizations in `test/playguard-core.test.mjs`. `test/design-diff.test.mjs` covers the design-diff side: property extraction from both upstream Figma shapes (REST and Framelink), colour/border/typography normalization, node resolution including the not-found case, the comparison and tolerance rules, and the generated auto-map and eval scripts. `test/proxy.test.mjs` drives the built `dist/index.js` over stdio against a fake upstream (`test/fixtures/fake-pw.mjs`), covering the CallTool path end to end: call logging (`errText`, `thrown`, argument shape), the eval cache, snapshot compaction, dead-browser revive, screenshot redirect, prefetch on/off, `--codegen` handling and the batching hints.
+Covers `collapseRuns`, `compactSnap` (including token budget boundary), the full Figma optimizer pipeline (`optimizeFigmaResponse`), the structural budget trim (`budgetTrimFigma`), and the artifact-path plumbing — `withOutputDir`, `figmaLocalPath`, and `resolveUpstream`, which locates the Playwright MCP through the module graph — in `test/playguard.test.mjs`, plus `dead()` crash detection, `splitArgs()` quoting, the shared `ttlCache()` helper, the `decideSnapshot()` cache/delta/hint decision logic, the `section`/`around`/`depth` snapshot filtering, the `looksLikeLoading()` smart-wait heuristic, the `sortDeep()` Figma cache-key normalization, and the Module 8 Framelink-shape optimizations in `test/playguard-core.test.mjs`. `test/design-diff.test.mjs` covers the design-diff side: property extraction from both upstream Figma shapes (REST and Framelink), colour/border/typography normalization, node resolution including the not-found case, the comparison and tolerance rules, and the generated auto-map and eval scripts. `test/proxy.test.mjs` drives the built `dist/index.js` over stdio against a fake upstream (`test/fixtures/fake-pw.mjs`), covering the CallTool path end to end: call logging (`errText`, `thrown`, argument shape), the eval cache, snapshot compaction, dead-browser revive, screenshot redirect, prefetch on/off, `--codegen` handling, the batching hints, the long-script timeout and its error, `filename` logging and the error hints. `test/hints.test.mjs` covers the hint patterns, the parameter list built from a schema and Figma's Retry-After parsing; the Framelink rate-limit retry and the short-answer passthrough run in `test/proxy.test.mjs` against `test/fixtures/fake-framelink.mjs`.
 
 The Chrome DevTools side is covered by `test/devtools.test.mjs` (launch defaults, `tools/list` rewrite, network summary, request trim, trace trim, error hints), `test/devtools-snapshot.test.mjs` (snapshot compaction keeps every interactive uid, `UNCHANGED`/delta decisions) and `test/upstream.test.mjs` (lazy spawn and single-flight revive), plus the `devtools:` cases in `test/proxy.test.mjs` against a fake upstream (`test/fixtures/fake-devtools.mjs`): routing, env allowlist, workspace/cwd, the bounded `tools/list` wait, timeouts, screenshot policy, revive and passthrough.
 
@@ -750,6 +759,7 @@ playguard/
 │   ├── figma-optimize.ts           Figma response optimizer (Modules 1–8)
 │   ├── design-diff.ts              Figma ↔ browser property extraction and diffing
 │   ├── a11y.ts                     axe-core page script and report for playguard_a11y_audit
+│   ├── hints.ts                    Error hints, argument lists from schemas, Figma rate-limit parsing
 │   ├── devtools.ts                 Chrome DevTools launch defaults, tools/list, network/trace/error rewrites
 │   ├── devtools-snapshot.ts        Chrome DevTools snapshot compaction and UNCHANGED/delta decision
 │   ├── docs-optimize.ts            Shopify Dev / Context7 tools/list and response rewrites
@@ -774,8 +784,9 @@ playguard/
 │   ├── upstream.test.mjs           Lazy spawn and revive of an upstream
 │   ├── docs-optimize.test.mjs      Shopify Dev / Context7 rewrites against recorded responses, disk cache
 │   ├── a11y.test.mjs               axe page script and report against a stub axe
+│   ├── hints.test.mjs              Error hints, argument lists, Figma Retry-After parsing
 │   ├── proxy.test.mjs              CallTool path end to end against fake upstreams
-│   └── fixtures/                   fake-pw.mjs, fake-devtools.mjs, fake-docs.mjs, fake-figma-http.mjs, recorded upstream responses
+│   └── fixtures/                   fake-pw.mjs, fake-devtools.mjs, fake-docs.mjs, fake-figma-http.mjs, fake-framelink.mjs, recorded upstream responses
 ├── .github/workflows/ci.yml        Runs npm test on push/PR
 ├── logs/                           Per-day NDJSON call logs (auto-created at runtime)
 ├── .playguard/                     Auto-created artifact root

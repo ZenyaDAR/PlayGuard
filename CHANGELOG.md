@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.11.0 — 2026-12-11
+
+Fixes for the failures that repeated most in the 0.10.x call logs (21 614 calls, 132 sessions).
+
+### Changed
+- `browser_run_code_unsafe` gets a 180 s request timeout instead of the MCP SDK's 60 s
+  (`PLAYGUARD_PW_TIMEOUT`, seconds; `0` = SDK default): 208 of its calls had been cut off
+  at exactly 60 s. `browser_evaluate` keeps 60 s (14 timeouts, and Playwright gives it no
+  timeout of its own, so a hung page promise would cost 3 minutes). A timeout on either
+  returns a tool error saying so and how to split the script, instead of a bare
+  `MCP error -32001`.
+- Framelink: a Figma rate limit with a Retry-After of up to 5 s is waited out and retried
+  once (both Framelink tools only read). A longer one — the plan's quota — is not retried;
+  the error gets a note on how long it lasts and what to do instead.
+
+### Added
+- One-line `[PlayGuard]` hints after Playwright errors that do not say what to do next:
+  sandbox globals missing in `browser_run_code_unsafe` (`require`, `setTimeout`, `fetch`,
+  `URL`…), a file outside the allowed folders, a missing relative `filename` (resolved
+  against PlayGuard's working folder, not `.playguard/.qa`), `browser_file_upload` without
+  a file chooser, `browser_handle_dialog` with no dialog, a browser profile held by another
+  session. The `browser_run_code_unsafe` description mentions the sandbox up front.
+- An argument-validation error from any upstream (e.g. `validate_theme` without
+  `absoluteThemePath`) lists the tool's parameters from its schema.
+- All hints are appended after the upstream's text and turned off by `PLAYGUARD_HINTS=false`.
+
+### Fixed
+- `browser_run_code_unsafe` called with `filename` was logged as empty code
+  (`codeChars: 0`, 54% of its calls); the log now measures the file (`codeSource: "file"`,
+  `codeFileMissing` when unreadable). The code itself is still never logged.
+- A Playwright call that threw was logged with its url only; it now carries its argument
+  fields (`codeChars`, `scriptHash`, `waitKind`…) and `timeoutMs` on a timeout.
+- A short Figma answer the optimizer could not shrink (`download_figma_images`' status
+  line) came back longer, under a `-−12%` header. It now passes through untouched.
+
 ## 0.10.2 — 2026-12-03
 
 ### Fixed

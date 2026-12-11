@@ -9,12 +9,12 @@
     "source": "github",
     "id": "1272564262"
   },
-  "version": "0.10.2",
+  "version": "0.11.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "playguard",
-      "version": "0.10.2",
+      "version": "0.11.0",
       "transport": {
         "type": "stdio"
       },

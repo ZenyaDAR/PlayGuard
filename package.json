@@ -1,7 +1,7 @@
 {
   "name": "playguard",
   "mcpName": "io.github.ZenyaDAR/playguard",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "description": "Proxy MCP: one MCP server that runs Playwright, Figma, Chrome DevTools, Shopify Dev and Context7 under the hood and optimizes their responses — fewer tokens, session recovery, caching",
   "keywords": [
     "mcp",
@@ -42,7 +42,7 @@
     "start": "node dist/index.js",
     "bench": "node bench/run.mjs",
     "analyze": "node bench/analyze.mjs",
-    "test": "tsc && node --test test/playguard.test.mjs test/playguard-core.test.mjs test/design-diff.test.mjs test/proxy.test.mjs test/devtools-snapshot.test.mjs test/devtools.test.mjs test/upstream.test.mjs test/docs-optimize.test.mjs test/a11y.test.mjs",
+    "test": "tsc && node --test test/playguard.test.mjs test/playguard-core.test.mjs test/design-diff.test.mjs test/proxy.test.mjs test/devtools-snapshot.test.mjs test/devtools.test.mjs test/upstream.test.mjs test/docs-optimize.test.mjs test/a11y.test.mjs test/hints.test.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

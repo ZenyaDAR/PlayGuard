@@ -20,7 +20,7 @@ import { extractFigmaProperties, buildBrowserEvalScript, normalizeBrowserRespons
 import {
   splitArgs, VERSION, LOG_DIR, __dir, UPDATE_CHECK, FIGMA_DIR, PW_CMD, PW_ARGS, FIGMA_CMD, FIGMA_ARGS,
   SCREENSHOTS, COMPACT, EVAL_CACHE_TTL, PREFETCH_SNAPSHOT,
-  SMART_WAIT, SMART_WAIT_MS, SMART_WAIT_MAX_RETRIES, EVAL_COMPACT_THRESHOLD,
+  SMART_WAIT, SMART_WAIT_MS, SMART_WAIT_MAX_RETRIES, EVAL_COMPACT_THRESHOLD, PW_TIMEOUT_MS,
   FIGMA_MCP_URL, FIGMA_ENABLED, FIGMA_REMOTE_REFUSED, FIGMA_URL_INVALID, FIGMA_URL_SAFE, FIGMA_CACHE_TTL, FIGMA_TEXT_COMPACT,
   DESIGN_DIFF_TOLERANCE_PX, DESIGN_DIFF_TOLERANCE_COLOR,
   DELTA_THRESHOLD, DELTA_ENABLED, HINT_THRESHOLD, HINTS,
@@ -47,6 +47,9 @@ import {
 } from "./snapshot.js";
 import { optimizeFigmaResponse, budgetTrimFigma, type FigmaOptStats } from "./figma-optimize.js";
 import { loadAxeSource, buildAxeScript, formatAxe, DEFAULT_TAGS, type AxeSummary } from "./a11y.js";
+import { playwrightErrorHint, argsHint, figmaRetryAfter, figmaRateLimitHint, readCodeFile } from "./hints.js";
+import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 
 // Re-exported so tests (and downstream importers) can reach the pure helpers
 // straight off dist/index.js, unchanged by the module split.
@@ -135,7 +138,8 @@ const sha8 = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 // settle wait (≥0.5 s), so fewer, bigger calls are the only way to cut that time.
 const TOOL_HINTS: Record<string, string> = {
   browser_evaluate: "[PlayGuard] Each call waits ≥0.5–1.5 s for the page to settle. Combine related checks into one function that returns an object instead of calling this repeatedly.",
-  browser_run_code_unsafe: "[PlayGuard] Each call waits for the page to settle. Prefer one script that loops over viewports/states over several calls.",
+  browser_run_code_unsafe: "[PlayGuard] Each call waits for the page to settle: loop over viewports/states in one script. " +
+    "Only `page` exists here (no require, setTimeout, fetch): use page.waitForTimeout.",
   browser_wait_for: "[PlayGuard] Prefer waiting for text over a fixed time.",
 };
 export function annotateTools(tools: Tool[]): Tool[] {
@@ -145,6 +149,21 @@ export function annotateTools(tools: Tool[]): Tool[] {
   }
   return tools;
 }
+
+// Every listed tool's input schema, refreshed on each tools/list: argsHint spells out the
+// parameters when an upstream rejects a call's arguments.
+const toolSchemas = new Map<string, Tool["inputSchema"]>();
+
+// run_code gets PLAYGUARD_PW_TIMEOUT instead of the SDK's 60 s: 208 of its calls were cut off
+// there in 0.10.x. evaluate keeps 60 s — it timed out 14 times, and with no timeout of its
+// own in Playwright a hung page promise would cost 3 minutes instead of one. A timeout on
+// either comes back as a tool error that says what happened.
+const PW_LONG_TOOLS = new Set(["browser_run_code_unsafe"]);
+const PW_SLOW_TOOLS = new Set(["browser_run_code_unsafe", "browser_evaluate"]);
+const PW_SLOW_OPTS = PW_TIMEOUT_MS > 0 ? { timeout: PW_TIMEOUT_MS } : undefined;
+const pwLimitMs = (name: string) => (PW_LONG_TOOLS.has(name) && PW_TIMEOUT_MS) || DEFAULT_REQUEST_TIMEOUT_MSEC;
+export const isRequestTimeout = (e: unknown) =>
+  (e instanceof McpError && e.code === ErrorCode.RequestTimeout) || /MCP error -32001\b/.test(String(e));
 
 const DEAD_RE =/Target.*closed|Browser.*closed|page.*closed|connect ECONNREFUSED|crashed|Navigation failed because page|Protocol error.*Target/i;
 
@@ -210,6 +229,9 @@ const evalCache = ttlCache<Awaited<ReturnType<Client["callTool"]>>>(CACHE_MAX_EN
 let figmaConn: Client | null = null;
 let figmaPending: Promise<Client> | null = null;
 const figmaToolNames = new Set<string>();
+// Longest Figma Retry-After that is waited out and retried once. 0.10.x logs: burst limits
+// said 1–4 s; the plan quota said ~400 000 s.
+const FIGMA_RETRY_MAX_S = 5;
 const figmaCache = ttlCache<unknown>(CACHE_MAX_ENTRIES);
 
 async function spawnConn(): Promise<Client> {
@@ -516,7 +538,7 @@ async function callDevtools(name: string, args: ToolArgs): Promise<Awaited<Retur
 
   if (r.isError) {
     extra.errText = errSummary(items);
-    const hint = DEVTOOLS_OPTIMIZE ? devtoolsErrorHint(allText) : null;
+    const hint = DEVTOOLS_OPTIMIZE ? devtoolsErrorHint(allText) ?? (HINTS ? argsHint(name, allText, toolSchemas.get(name)) : null) : null;
     if (hint) { content = [...content, { type: "text", text: hint }]; extra.hinted = true; }
   } else {
     // Invalidate before reading any snapshot in this response: an action called with
@@ -679,8 +701,11 @@ function docsUpstream(spec: DocsSpec) {
     const items = r.content as ContentItem[];
     const textBytes = (cs: ContentItem[]) => cs.reduce((s, c) => s + (c.type === "text" && c.text ? Buffer.byteLength(c.text) : 0), 0);
     let content = items;
-    if (r.isError) extra.errText = errSummary(items);
-    else if (DOCS_OPTIMIZE && !raw) {
+    if (r.isError) {
+      extra.errText = errSummary(items);
+      const hint = DOCS_OPTIMIZE && HINTS ? argsHint(name, items.map(c => c.text ?? "").join("\n"), toolSchemas.get(name)) : null;
+      if (hint) { content = [...items, { type: "text", text: hint }]; extra.hinted = true; }
+    } else if (DOCS_OPTIMIZE && !raw) {
       content = items.map((c) => {
         if (c.type !== "text" || !c.text) return c;
         const w = spec.rewrite(name, c.text);
@@ -1122,6 +1147,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   // Merged in a fixed order: a collision always resolves the same way.
   const docsLists = await docsP;
   docsUps.forEach((d, i) => d.merge(docsLists[i], result.tools as Tool[]));
+  for (const t of result.tools as Tool[]) toolSchemas.set(t.name, t.inputSchema);
   return result;
 });
 
@@ -1252,7 +1278,29 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
         mkdirSync(figmaDir, { recursive: true });
         callArgs = { ...args, localPath: figmaDir };
       }
-      const r = c ? await c.callTool({ name, arguments: callArgs }) : await callFigmaHttp(name, callArgs as ToolArgs);
+      let r = c ? await c.callTool({ name, arguments: callArgs }) : await callFigmaHttp(name, callArgs as ToolArgs);
+      // Framelink passes Figma's 429 on with a Retry-After. A short one is a burst limit:
+      // wait it out and retry once (its tools read from Figma; download_figma_images only
+      // rewrites the same files, so a retry cannot duplicate work).
+      // A long one is the plan's quota — say so instead of letting the agent hammer it.
+      let rateLimited: number | undefined;
+      let rateRetried: true | undefined;
+      if (c && r.isError) {
+        const wait = figmaRetryAfter((r.content as ContentItem[]).map(x => x.text ?? "").join(" "));
+        if (wait !== null) {
+          rateLimited = wait;
+          if (wait <= FIGMA_RETRY_MAX_S) {
+            await new Promise(res => setTimeout(res, wait * 1000 + 250));
+            r = await c.callTool({ name, arguments: callArgs });
+            rateRetried = true;
+            const again = r.isError ? figmaRetryAfter((r.content as ContentItem[]).map(x => x.text ?? "").join(" ")) : null;
+            if (again !== null && again > FIGMA_RETRY_MAX_S && HINTS)
+              r = { ...r, content: [...(r.content as ContentItem[]), { type: "text", text: figmaRateLimitHint(again) }] } as typeof r;
+          } else if (HINTS) {
+            r = { ...r, content: [...(r.content as ContentItem[]), { type: "text", text: figmaRateLimitHint(wait) }] } as typeof r;
+          }
+        }
+      }
       let out = r;
       let figmaStats: FigmaOptStats | undefined;
       let textTruncated = false;
@@ -1278,16 +1326,21 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
             // Not caught here: a throw inside the optimizer itself is a real bug, not an
             // upstream format mismatch — let it propagate instead of being mislabeled as parseSkip.
             const { data, stats: st } = optimizeFigmaResponse(parsed, Buffer.byteLength(raw));
-            figmaStats = st;
             parsedData = data;
-            const pct = Math.round((1 - st.outBytes / st.inBytes) * 100);
-            out = {
-              ...r,
-              content: [
-                { type: "text", text: `[PlayGuard figma: -${pct}% (${(st.inBytes / 1024).toFixed(1)}KB→${(st.outBytes / 1024).toFixed(1)}KB)]\n` + JSON.stringify(data) },
-                ...(r.content as any[]).slice(1),
-              ],
-            };
+            if (st.outBytes < st.inBytes) {
+              figmaStats = st;
+              const pct = Math.round((1 - st.outBytes / st.inBytes) * 100);
+              out = {
+                ...r,
+                content: [
+                  { type: "text", text: `[PlayGuard figma: -${pct}% (${(st.inBytes / 1024).toFixed(1)}KB→${(st.outBytes / 1024).toFixed(1)}KB)]\n` + JSON.stringify(data) },
+                  ...(r.content as any[]).slice(1),
+                ],
+              };
+            }
+            // Otherwise nothing to trim (a short status line like download_figma_images'):
+            // re-serializing it plus our header only made it longer, so the original passes
+            // through untouched and no optimizer stats are logged.
           }
         } else {
           parseSkip = "no-json-item";
@@ -1333,6 +1386,7 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
         ...figmaLogBase,
         cacheHit: false,
         errText: r.isError ? errSummary(r.content) : undefined,
+        rateLimited, retried: rateRetried,
         parseSkip,
         textTruncated: textTruncated || undefined,
         textFullChars,
@@ -1422,13 +1476,16 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
       }
     }
   }
+  // Taken from the arguments before the call, so a call that throws is logged with them too.
+  const argFields = argLogFields(name, args as ToolArgs);
+  if (scriptHash) argFields.scriptHash = scriptHash;
 
   let wasRetried = false;
   const invoke = async (retry = false): Promise<Awaited<ReturnType<Client["callTool"]>>> => {
     if (retry) wasRetried = true;
     const c = retry ? await revive() : await getConn();
     try {
-      let r = await c.callTool({ name, arguments: args });
+      let r = await c.callTool({ name, arguments: args }, undefined, PW_LONG_TOOLS.has(name) ? PW_SLOW_OPTS : undefined);
       const bodyText = (r.content as Array<{ text?: string }>).map((x) => x.text ?? "").join(" ");
       if (!retry && r.isError && dead(bodyText)) return invoke(true);
 
@@ -1501,7 +1558,21 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
     result = await invoke();
   } catch (e) {
     // Without this a thrown upstream error never reached the log at all.
-    logCall(name, Date.now() - t0, true, { url, errText: errSummary(e), thrown: true });
+    const timedOut = PW_SLOW_TOOLS.has(name) && isRequestTimeout(e);
+    logCall(name, Date.now() - t0, true, {
+      url, ...argFields, errText: errSummary(e), thrown: true, timeoutMs: timedOut ? pwLimitMs(name) : undefined,
+    });
+    // A bare "MCP error -32001" tells the agent nothing; as a tool error it can act on it.
+    if (timedOut) {
+      const advice = HINTS
+        ? " It may still be running in the browser. Split it into smaller calls and replace fixed " +
+          "page.waitForTimeout() pauses with page.waitForSelector()/waitForResponse()."
+        : "";
+      return {
+        content: [{ type: "text", text: `[PlayGuard] ${name} timed out after ${+(pwLimitMs(name) / 1000).toFixed(1)} s (${errSummary(e)}).${advice}` }],
+        isError: true,
+      };
+    }
     throw e;
   }
 
@@ -1526,10 +1597,9 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
   // ── Build logCall extra fields ─────────────────────────────────────────────
   const r = result as typeof result & { _snapMeta?: SnapshotMeta };
 
-  let extra: Record<string, unknown> = { url };
+  let extra: Record<string, unknown> = { url, ...argFields };
   if (wasRetried) extra.retried = true;
   if (result.isError) extra.errText = errSummary(result.content);
-  const a = args as ToolArgs;
 
   if (name === "browser_snapshot") {
     const m = r._snapMeta;
@@ -1550,28 +1620,52 @@ const handleCall = async ({ params: { name, arguments: args = {} } }: { params: 
       depth: m?.depth,
     };
   } else if (name === "browser_evaluate") {
-    extra = { ...extra, scriptHash, outputBytes: evalOutputBytes, truncated: evalTruncated };
-  } else if (name === "browser_wait_for") {
-    // Shape only — tells a fixed sleep (`time`) from a real condition.
-    extra.waitKind = a.time !== undefined ? "time" : a.text !== undefined ? "text" : a.textGone !== undefined ? "textGone" : undefined;
-    if (typeof a.time === "number") extra.waitTime = a.time;
-  } else if (name === "browser_run_code_unsafe") {
-    // Length + hash like evaluate's scriptHash; the code itself stays out of the log.
-    const code = String(a.code ?? "");
-    Object.assign(extra, { codeChars: code.length, codeHash: sha8(code), codeSleeps: code.split("waitForTimeout(").length - 1 });
+    extra = { ...extra, outputBytes: evalOutputBytes, truncated: evalTruncated };
   } else if (name === "browser_take_screenshot" && !result.isError) {
     const screenshotBytes = (result.content as Array<{ type?: string; data?: string }>)
       .reduce((s, c) => s + (c.data ? Math.round(c.data.length * 3 / 4) : 0), 0);
     if (screenshotBytes > 0) extra.screenshotBytes = screenshotBytes;
-    // Distinguishes "agent explicitly wanted pixels" from "redirect wasn't active".
-    if (a.visual) extra.visual = true;
-    if (a.fullPage) extra.fullPage = true;
-    if (a.type) extra.type = a.type;
+  }
+
+  // Appended after the upstream's own error, never instead of it.
+  if (result.isError && HINTS) {
+    const errorText = (result.content as ContentItem[]).map(c => c.text ?? "").join("\n");
+    const hint = playwrightErrorHint(name, errorText, { qa: QA_DIR, cwd: process.cwd() }) ?? argsHint(name, errorText, toolSchemas.get(name));
+    if (hint) {
+      result = { ...result, content: [...(result.content as ContentItem[]), { type: "text", text: hint }] } as typeof result;
+      extra.hinted = true;
+    }
   }
 
   logCall(name, Date.now() - t0, !!result.isError, extra);
   return result;
 };
+
+// Log fields that come from a call's arguments alone (shape, length, hash — never the text).
+function argLogFields(name: string, a: ToolArgs): Record<string, unknown> {
+  const f: Record<string, unknown> = {};
+  const codeFields = (code: string) => ({ codeChars: code.length, codeHash: sha8(code), codeSleeps: code.split("waitForTimeout(").length - 1 });
+  if (name === "browser_wait_for") {
+    // Tells a fixed sleep (`time`) from a real condition.
+    f.waitKind = a.time !== undefined ? "time" : a.text !== undefined ? "text" : a.textGone !== undefined ? "textGone" : undefined;
+    if (typeof a.time === "number") f.waitTime = a.time;
+  } else if (name === "browser_run_code_unsafe") {
+    // Playwright runs `filename`'s contents when it is given, and ignores `code`. Its child
+    // process inherits our cwd, which is where it resolves a relative filename.
+    if (typeof a.filename === "string" && a.filename) {
+      f.codeSource = "file";
+      const code = readCodeFile(a.filename, process.cwd());
+      if (code === null) f.codeFileMissing = true;
+      else Object.assign(f, codeFields(code));
+    } else Object.assign(f, codeFields(String(a.code ?? "")));
+  } else if (name === "browser_take_screenshot") {
+    // Distinguishes "agent explicitly wanted pixels" from "redirect wasn't active".
+    if (a.visual) f.visual = true;
+    if (a.fullPage) f.fullPage = true;
+    if (a.type) f.type = a.type;
+  }
+  return f;
+}
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const r = await handleCall(req);

@@ -25,9 +25,12 @@ const SNAPSHOT = [
   "    - button \"Buy\" [ref=e8]",
 ].join("\n");
 
-const tool = (name) => ({ name, description: `fake ${name}`, inputSchema: { type: "object", properties: {} } });
+const SCHEMAS = {
+  browser_click: { type: "object", properties: { element: { type: "string" }, target: { type: "string" } }, required: ["target"] },
+};
+const tool = (name) => ({ name, description: `fake ${name}`, inputSchema: SCHEMAS[name] ?? { type: "object", properties: {} } });
 const NAMES = ["browser_navigate", "browser_evaluate", "browser_snapshot", "browser_click",
-  "browser_wait_for", "browser_run_code_unsafe", "browser_take_screenshot"];
+  "browser_wait_for", "browser_run_code_unsafe", "browser_take_screenshot", "browser_handle_dialog", "browser_file_upload"];
 
 const server = new Server({ name: "fake-pw", version: "0.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: NAMES.map(tool) }));
@@ -48,14 +51,32 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params: { name, argumen
         ];
         return text(`### Result\n${JSON.stringify({ v, passes: 30, incomplete: ["color-contrast"], version: "4.14.0", url: "https://a.test/" }, null, 2)}`);
       }
+      if (/sleep:(\d+)/.test(String(args.function))) await new Promise(r => setTimeout(r, Number(/sleep:(\d+)/.exec(String(args.function))[1])));
       return text(withCode("### Result\n42", "await page.evaluate('() => 42');"));
     case "browser_snapshot": return text(`### Page snapshot\n\`\`\`yaml\n${SNAPSHOT}\n\`\`\``);
+    case "browser_file_upload": return text('### Error\nError: The tool "browser_file_upload" can only be used when there is related modal state present.', true);
+    case "browser_run_code_unsafe": {
+      // Upstream texts recorded in the 0.10.x logs; `sleep:<ms>` stands in for a long script.
+      const code = String(args.code ?? "");
+      const sleep = /sleep:(\d+)/.exec(code);
+      if (sleep) await new Promise(r => setTimeout(r, Number(sleep[1])));
+      if (code.includes("setTimeout(")) return text("### Error\nReferenceError: setTimeout is not defined", true);
+      return text("### Result\nok");
+    }
+    case "browser_handle_dialog":
+      // The generic message every modal-state tool gets (defineTabTool), and a CDP-level race.
+      if (args.generic) return text('### Error\nError: The tool "browser_handle_dialog" can only be used when there is related modal state present.', true);
+      return text("### Error\nError: Protocol error (Page.handleJavaScriptDialog): No dialog is showing", true);
     case "browser_click":
+      if (args.target === undefined) return text('### Error\nInvalid arguments for tool "browser_click": ✖ Invalid input: expected string, received undefined → at target', true);
       if (args.target === "timeout") return text("### Result\nTimeoutError: locator.click: Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator", true);
       if (args.target === "throw") throw new Error("fake upstream exploded");
       if (args.target === "dead" && priorDead === 0) return text("Error: Target page, context or browser has been closed", true);
       return text(withCode("### Result\nclicked", "await page.click();"));
-    case "browser_take_screenshot": return { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] };
+    case "browser_take_screenshot":
+      if (String(args.filename ?? "").includes("outside"))
+        return text(`### Error\nError: File access denied: ${args.filename} is outside allowed roots. Allowed roots: /qa, /project`, true);
+      return { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] };
     default: return text("### Result\nok");
   }
 });

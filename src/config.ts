@@ -45,6 +45,10 @@ export const SMART_WAIT_MS = num(process.env.PLAYGUARD_SMART_WAIT_MS, 1000);
 export const SMART_WAIT_MAX_RETRIES = num(process.env.PLAYGUARD_SMART_WAIT_MAX_RETRIES, 3);
 export const SMART_WAIT_MIN_REFS = num(process.env.PLAYGUARD_SMART_WAIT_MIN_REFS, 5);
 export const EVAL_COMPACT_THRESHOLD = num(process.env.PLAYGUARD_EVAL_COMPACT, 10000); // chars; 0 = off
+// Request timeout for browser_run_code_unsafe. Agents' scripts loop over viewports with fixed
+// waits; at the SDK's 60 s default hundreds of them were cut off.
+// seconds; 0 = the SDK default (60 s)
+export const PW_TIMEOUT_MS = Math.round(Math.max(0, num(process.env.PLAYGUARD_PW_TIMEOUT, 180, parseFloat)) * 1000);
 export const FIGMA_MCP_CMD = process.env.FIGMA_MCP_CMD; // stdio upstream (Framelink)
 // Official Figma MCP over HTTP — the desktop app's server, http://127.0.0.1:3845/mcp.
 // No key: the Figma app's own login authorizes it. Wins over FIGMA_MCP_CMD when both are set.

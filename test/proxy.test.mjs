@@ -16,7 +16,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const ENTRY = resolve(here, "..", "dist", "index.js");
 const FAKE = resolve(here, "fixtures", "fake-pw.mjs");
 
-async function start(env = {}) {
+async function start(env = {}, { cwd } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pg-proxy-"));
   const calls = join(dir, "calls.ndjson");
   const transport = new StdioClientTransport({
@@ -31,6 +31,7 @@ async function start(env = {}) {
       PLAYGUARD_UPDATE_CHECK: "false",
       ...env,
     },
+    ...(cwd ? { cwd } : {}),
     stderr: "ignore",
   });
   const client = new Client({ name: "proxy-test", version: "0" });
@@ -38,6 +39,7 @@ async function start(env = {}) {
   const lines = (f) => existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)) : [];
   return {
     client,
+    dir,
     call: (name, args = {}) => client.callTool({ name, arguments: args }),
     // logCall uses async appendFile — give it a beat to land.
     log: async () => {
@@ -991,5 +993,165 @@ test("docs: a colliding tool name stays with Playwright", async () => {
     assert.equal(tools.filter(t => t.name === "browser_click").length, 1);
     await pg.call("browser_click", { target: "e8" });
     assert.ok(!pg.shop().some(c => c.name === "browser_click"));
+  } finally { await pg.close(); }
+});
+
+// ── 0.11.0: fixes from the 0.10.x call logs ─────────────────────────────────
+test("playwright: run_code past PLAYGUARD_PW_TIMEOUT gets a tool error with advice, logged with the code shape", async () => {
+  const pg = await start({ PLAYGUARD_PW_TIMEOUT: "0.5" });
+  try {
+    const code = "async (page) => { /* sleep:1500 */ await page.waitForTimeout(1); }";
+    const r = await pg.call("browser_run_code_unsafe", { code });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /timed out after 0\.5 s.*-32001.*Split it into smaller calls/);
+    const row = (await pg.log()).find(l => l.tool === "browser_run_code_unsafe");
+    assert.equal(row.thrown, true);
+    assert.equal(row.timeoutMs, 500);
+    assert.equal(row.codeChars, code.length);
+    assert.equal(row.codeSleeps, 1);
+  } finally { await pg.close(); }
+});
+
+test("playwright: a slow run_code within PLAYGUARD_PW_TIMEOUT succeeds", async () => {
+  const pg = await start({ PLAYGUARD_PW_TIMEOUT: "5" });
+  try {
+    const r = await pg.call("browser_run_code_unsafe", { code: "async (page) => { /* sleep:800 */ }" });
+    assert.ok(!r.isError);
+    assert.match(text(r), /ok/);
+  } finally { await pg.close(); }
+});
+
+test("playwright: evaluate keeps the SDK's 60 s, not PLAYGUARD_PW_TIMEOUT", async () => {
+  const pg = await start({ PLAYGUARD_PW_TIMEOUT: "0.5" });
+  try {
+    const r = await pg.call("browser_evaluate", { function: "() => { /* sleep:1200 */ return 1; }" });
+    assert.ok(!r.isError, text(r));
+  } finally { await pg.close(); }
+});
+
+test("playwright: the modal-state message gets the hint for its own tool", async () => {
+  const pg = await start();
+  try {
+    const dlg = await pg.call("browser_handle_dialog", { accept: true, generic: true });
+    assert.match(text(dlg), /\[PlayGuard\] No dialog is open any more/);
+    assert.ok(!text(dlg).includes("file chooser"));
+    const up = await pg.call("browser_file_upload", { paths: [] });
+    assert.match(text(up), /\[PlayGuard\] Click the file input/);
+  } finally { await pg.close(); }
+});
+
+test("docs: PLAYGUARD_HINTS=false leaves an argument error untouched", async () => {
+  const pg = await startDocs({ PLAYGUARD_HINTS: "false" });
+  try {
+    const r = await pg.call("validate_theme", { filesCreatedOrUpdated: [] });
+    assert.ok(r.isError && !text(r).includes("[PlayGuard]"));
+  } finally { await pg.close(); }
+});
+
+test("playwright: other tools still throw on an upstream exception (no timeout conversion)", async () => {
+  const pg = await start({ PLAYGUARD_PW_TIMEOUT: "0.5" });
+  try {
+    await assert.rejects(pg.call("browser_click", { target: "throw" }));
+  } finally { await pg.close(); }
+});
+
+test("playwright: run_code with filename logs the file's shape; a missing file is flagged", async () => {
+  // Playwright resolves a relative filename against its working folder, which it inherits.
+  const work = mkdtempSync(join(tmpdir(), "pg-cwd-"));
+  const { writeFileSync } = await import("fs");
+  const code = "async (page) => { await page.waitForTimeout(100); return 1; }";
+  writeFileSync(join(work, "s.js"), code);
+  const pg = await start({}, { cwd: work });
+  try {
+    await pg.call("browser_run_code_unsafe", { filename: "s.js" });
+    await pg.call("browser_run_code_unsafe", { filename: "missing.js" });
+    const [ok, missing] = (await pg.log()).filter(l => l.tool === "browser_run_code_unsafe");
+    assert.equal(ok.codeSource, "file");
+    assert.equal(ok.codeChars, code.length);
+    assert.equal(ok.codeSleeps, 1);
+    assert.equal(missing.codeSource, "file");
+    assert.equal(missing.codeFileMissing, true);
+    assert.equal(missing.codeChars, undefined);
+  } finally { await pg.close(); }
+});
+
+test("playwright: known errors get a hint appended after the upstream's own text", async () => {
+  const pg = await start();
+  try {
+    await pg.client.listTools();
+    const sandbox = await pg.call("browser_run_code_unsafe", { code: "async (page) => { await new Promise(r => setTimeout(r, 10)); }" });
+    assert.match(text(sandbox), /setTimeout is not defined[\s\S]*\[PlayGuard\].*only `page`/);
+    const roots = await pg.call("browser_take_screenshot", { filename: "C:/Temp/outside.png" });
+    assert.match(text(roots), /outside allowed roots[\s\S]*\[PlayGuard\] Only files inside .*relative filename is resolved against/);
+    const dialog = await pg.call("browser_handle_dialog", { accept: true });
+    assert.match(text(dialog), /\[PlayGuard\] No dialog is open any more/);
+    const args = await pg.call("browser_click", {});
+    assert.match(text(args), /\[PlayGuard\] browser_click takes: target \(string, required\), element \(string\)\./);
+    const plain = await pg.call("browser_click", { target: "timeout" });
+    assert.ok(!text(plain).includes("[PlayGuard]"));
+    const log = await pg.log();
+    assert.equal(log.filter(l => l.hinted === true).length, 4);
+  } finally { await pg.close(); }
+});
+
+test("playwright: PLAYGUARD_HINTS=false leaves error text untouched", async () => {
+  const pg = await start({ PLAYGUARD_HINTS: "false" });
+  try {
+    const r = await pg.call("browser_handle_dialog", { accept: true });
+    assert.ok(!text(r).includes("[PlayGuard]"));
+  } finally { await pg.close(); }
+});
+
+test("docs: an argument-validation error lists the tool's parameters", async () => {
+  const pg = await startDocs();
+  try {
+    const r = await pg.call("validate_theme", { filesCreatedOrUpdated: [] });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /\[PlayGuard\] validate_theme takes: .*absoluteThemePath \(string, required\)/);
+    assert.equal((await docsLog(pg, "shopify-dev", "validate_theme"))[0].hinted, true);
+  } finally { await pg.close(); }
+});
+
+const FAKE_FRAMELINK = resolve(here, "fixtures", "fake-framelink.mjs");
+async function startFramelink() {
+  const dir = mkdtempSync(join(tmpdir(), "pg-fl-"));
+  const calls = join(dir, "figma.ndjson");
+  const pg = await start({ FIGMA_MCP_CMD: `"${process.execPath}" "${FAKE_FRAMELINK}" "${calls}"` });
+  await pg.client.listTools();
+  return { ...pg, figma: () => existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)) : [] };
+}
+
+test("figma: a short rate limit is waited out and retried once", async () => {
+  const pg = await startFramelink();
+  try {
+    const r = await pg.call("get_figma_data", { fileKey: "burst", nodeId: "1:2" });
+    assert.ok(!r.isError, text(r));
+    const calls = pg.figma().filter(c => c.args.fileKey === "burst");
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].ts - calls[0].ts >= 1000);
+    const row = (await pg.log()).find(l => l.tool === "get_figma_data");
+    assert.equal(row.rateLimited, 1);
+    assert.equal(row.retried, true);
+    assert.equal(row.err, false);
+  } finally { await pg.close(); }
+});
+
+test("figma: a plan quota is not retried and says so", async () => {
+  const pg = await startFramelink();
+  try {
+    const r = await pg.call("get_figma_data", { fileKey: "quota", nodeId: "1:2" });
+    assert.equal(r.isError, true);
+    assert.match(text(r), /rate limit hit[\s\S]*\[PlayGuard\] Figma's API limit is used up for about 111 h/);
+    assert.equal(pg.figma().filter(c => c.args.fileKey === "quota").length, 1);
+  } finally { await pg.close(); }
+});
+
+test("figma: a short answer the optimizer cannot shrink passes through untouched", async () => {
+  const pg = await startFramelink();
+  try {
+    const r = await pg.call("download_figma_images", { fileKey: "k", nodes: [{ nodeId: "1:2", fileName: "a.png" }] });
+    assert.equal(text(r), "Success, 1 images downloaded: a.png");
+    const row = (await pg.log()).find(l => l.tool === "download_figma_images");
+    assert.ok(row.pct === undefined || row.pct >= 0);
   } finally { await pg.close(); }
 });
